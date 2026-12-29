@@ -1,0 +1,22 @@
+FROM ghcr.io/anyproto/any-sync-tools:latest
+
+ARG TARGETARCH
+ARG YQ_VERSION=v4.55.1
+
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+      bash ca-certificates curl perl python3 python3-yaml python-is-python3 util-linux; \
+    arch="${TARGETARCH:-$(dpkg --print-architecture)}"; \
+    curl -fsSL --retry 3 "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_${arch}" -o /usr/local/bin/yq; \
+    chmod 0755 /usr/local/bin/yq; \
+    /usr/local/bin/yq --version; \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /code
+
+COPY .env.example /code/.env.example
+COPY docker-generateconfig /code/docker-generateconfig
+COPY coolify-init.sh /code/coolify-init.sh
+
+ENTRYPOINT ["bash", "/code/coolify-init.sh"]
