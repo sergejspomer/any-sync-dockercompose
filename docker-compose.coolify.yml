@@ -1,0 +1,189 @@
+
+services:
+  any-sync-init:
+    build:
+      context: .
+      dockerfile: Dockerfile-any-sync-coolify
+    restart: "no"
+    environment:
+      EXTERNAL_LISTEN_HOSTS: "10.77.0.3"
+      S3_ENDPOINT: "${S3_ENDPOINT:?}"
+      S3_BUCKET: "${S3_BUCKET:?}"
+      S3_REGION: "${S3_REGION:?}"
+      AWS_ACCESS_KEY_ID: "${AWS_ACCESS_KEY_ID:?}"
+      AWS_SECRET_ACCESS_KEY: "${AWS_SECRET_ACCESS_KEY:?}"
+      ANY_SYNC_NODE_VERSION: "${ANY_SYNC_NODE_VERSION:-v0.13.1}"
+      ANY_SYNC_COORDINATOR_VERSION: "${ANY_SYNC_COORDINATOR_VERSION:-v0.13.0}"
+      ANY_SYNC_FILENODE_VERSION: "${ANY_SYNC_FILENODE_VERSION:-v0.13.0}"
+      ANY_SYNC_CONSENSUSNODE_VERSION: "${ANY_SYNC_CONSENSUSNODE_VERSION:-v0.13.0}"
+      MONGO_VERSION: "${MONGO_VERSION:-7.0.28}"
+      REDIS_VERSION: "${REDIS_VERSION:-7.2.0-v6}"
+    volumes:
+      - /opt/anysync-coolify/etc:/code/etc
+      - /opt/anysync-coolify/storage:/code/storage
+
+  mongo-1:
+    depends_on:
+      any-sync-init:
+        condition: service_completed_successfully
+    image: mongo:${MONGO_VERSION:-7.0.28}
+    restart: unless-stopped
+    command: ["--replSet", "rs0", "--port", "27001", "--bind_ip_all"]
+    volumes:
+      - /opt/anysync-coolify/storage/mongo-1:/data/db
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          mongosh --quiet --port 27001 --eval
+          'try { if (db.hello().isWritablePrimary) quit(0); rs.status(); }
+          catch (e) { try { rs.initiate({_id:"rs0",members:[{_id:0,host:"mongo-1:27001"}]}); } catch (ignored) {} }
+          quit(1);'
+      interval: 10s
+      timeout: 15s
+      start_period: 30s
+      retries: 20
+
+  redis:
+    depends_on:
+      any-sync-init:
+        condition: service_completed_successfully
+    image: redis/redis-stack-server:${REDIS_VERSION:-7.2.0-v6}
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --port
+      - "6379"
+      - --dir
+      - /data/
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 256mb
+      - --maxmemory-policy
+      - noeviction
+      - --protected-mode
+      - "no"
+      - --loadmodule
+      - /opt/redis-stack/lib/redisbloom.so
+    volumes:
+      - /opt/anysync-coolify/storage/redis:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -p 6379 ping | grep -qx PONG"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  coordinator-bootstrap:
+    image: ghcr.io/anyproto/any-sync-coordinator:${ANY_SYNC_COORDINATOR_VERSION:-v0.13.0}
+    restart: "no"
+    depends_on:
+      mongo-1:
+        condition: service_healthy
+    volumes:
+      - /opt/anysync-coolify/etc/any-sync-coordinator:/etc/any-sync-coordinator
+    command:
+      - /bin/any-sync-confapply
+      - -c
+      - /etc/any-sync-coordinator/config.yml
+      - -n
+      - /etc/any-sync-coordinator/network.yml
+      - -e
+
+  any-sync-coordinator:
+    image: ghcr.io/anyproto/any-sync-coordinator:${ANY_SYNC_COORDINATOR_VERSION:-v0.13.0}
+    restart: unless-stopped
+    mem_limit: 500m
+    depends_on:
+      mongo-1:
+        condition: service_healthy
+      coordinator-bootstrap:
+        condition: service_completed_successfully
+    ports:
+      - "10.77.0.3:1004:1004/tcp"
+      - "10.77.0.3:1014:1014/udp"
+    volumes:
+      - /opt/anysync-coolify/etc/any-sync-coordinator:/etc/any-sync-coordinator
+      - /opt/anysync-coolify/storage/networkStore/any-sync-coordinator:/networkStore
+
+  any-sync-filenode:
+    image: ghcr.io/anyproto/any-sync-filenode:${ANY_SYNC_FILENODE_VERSION:-v0.13.0}
+    restart: unless-stopped
+    mem_limit: 500m
+    depends_on:
+      redis:
+        condition: service_healthy
+      any-sync-coordinator:
+        condition: service_started
+    ports:
+      - "10.77.0.3:1005:1005/tcp"
+      - "10.77.0.3:1015:1015/udp"
+    volumes:
+      - /opt/anysync-coolify/etc/any-sync-filenode:/etc/any-sync-filenode
+      - /opt/anysync-coolify/etc/.aws:/root/.aws:ro
+      - /opt/anysync-coolify/storage/networkStore/any-sync-filenode:/networkStore
+
+  any-sync-node-1:
+    image: ghcr.io/anyproto/any-sync-node:${ANY_SYNC_NODE_VERSION:-v0.13.1}
+    restart: unless-stopped
+    mem_limit: 500m
+    depends_on:
+      any-sync-coordinator:
+        condition: service_started
+    ports:
+      - "10.77.0.3:1001:1001/tcp"
+      - "10.77.0.3:1011:1011/udp"
+    volumes:
+      - /opt/anysync-coolify/etc/any-sync-node-1:/etc/any-sync-node
+      - /opt/anysync-coolify/etc/.aws:/root/.aws:ro
+      - /opt/anysync-coolify/storage/any-sync-node-1:/storage
+      - /opt/anysync-coolify/storage/anyStorage/any-sync-node-1:/anyStorage
+      - /opt/anysync-coolify/storage/networkStore/any-sync-node-1:/networkStore
+
+  any-sync-node-2:
+    image: ghcr.io/anyproto/any-sync-node:${ANY_SYNC_NODE_VERSION:-v0.13.1}
+    restart: unless-stopped
+    mem_limit: 500m
+    depends_on:
+      any-sync-coordinator:
+        condition: service_started
+    ports:
+      - "10.77.0.3:1002:1002/tcp"
+      - "10.77.0.3:1012:1012/udp"
+    volumes:
+      - /opt/anysync-coolify/etc/any-sync-node-2:/etc/any-sync-node
+      - /opt/anysync-coolify/etc/.aws:/root/.aws:ro
+      - /opt/anysync-coolify/storage/any-sync-node-2:/storage
+      - /opt/anysync-coolify/storage/anyStorage/any-sync-node-2:/anyStorage
+      - /opt/anysync-coolify/storage/networkStore/any-sync-node-2:/networkStore
+
+  any-sync-node-3:
+    image: ghcr.io/anyproto/any-sync-node:${ANY_SYNC_NODE_VERSION:-v0.13.1}
+    restart: unless-stopped
+    mem_limit: 500m
+    depends_on:
+      any-sync-coordinator:
+        condition: service_started
+    ports:
+      - "10.77.0.3:1003:1003/tcp"
+      - "10.77.0.3:1013:1013/udp"
+    volumes:
+      - /opt/anysync-coolify/etc/any-sync-node-3:/etc/any-sync-node
+      - /opt/anysync-coolify/etc/.aws:/root/.aws:ro
+      - /opt/anysync-coolify/storage/any-sync-node-3:/storage
+      - /opt/anysync-coolify/storage/anyStorage/any-sync-node-3:/anyStorage
+      - /opt/anysync-coolify/storage/networkStore/any-sync-node-3:/networkStore
+
+  any-sync-consensusnode:
+    image: ghcr.io/anyproto/any-sync-consensusnode:${ANY_SYNC_CONSENSUSNODE_VERSION:-v0.13.0}
+    restart: unless-stopped
+    mem_limit: 500m
+    depends_on:
+      any-sync-coordinator:
+        condition: service_started
+    ports:
+      - "10.77.0.3:1006:1006/tcp"
+      - "10.77.0.3:1016:1016/udp"
+    volumes:
+      - /opt/anysync-coolify/etc/any-sync-consensusnode:/etc/any-sync-consensusnode
+      - /opt/anysync-coolify/storage/networkStore/any-sync-consensusnode:/networkStore

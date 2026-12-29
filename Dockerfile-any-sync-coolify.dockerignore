@@ -1,0 +1,6 @@
+**
+!Dockerfile-any-sync-coolify
+!.env.example
+!docker-generateconfig/
+!docker-generateconfig/**
+!coolify-init.sh
